@@ -52,7 +52,7 @@ def load_tables() -> dict:
     con = duckdb.connect()
     con.execute(
         f"CREATE VIEW txs AS SELECT * FROM read_parquet('{(PROC / 'transaction_scores.parquet').as_posix()}')")
-    lo, hi = con.execute("SELECT min(timestamp), max(timestamp) FROM txs").fetchone()
+    lo, hi = con.execute("SELECT min(timestamp), max(timestamp) FROM txs").fetchall()[0]
     accounts = accounts.copy()
     top_ids = accounts["risk"].nlargest(500).index
     alias = make_aliases(accounts.index)
