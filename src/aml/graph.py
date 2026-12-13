@@ -147,7 +147,7 @@ def ego_subgraph(
         exists = con.execute(
             "SELECT 1 FROM tx WHERE (src = ? OR dst = ?)" + time_sql + " LIMIT 1",
             [account_id, account_id, *params],
-        ).fetchone()
+        ).fetchall()
         g = nx.MultiDiGraph()
         if not exists:
             logger.info("No transactions for %s in the selected window", account_id)
