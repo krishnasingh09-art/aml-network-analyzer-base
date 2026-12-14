@@ -1,5 +1,4 @@
 """AML Investigation & Account Statement Risk Dashboard.
-"""AML Investigation & Account Statement Risk Dashboard.
 
 Supports two seamless modes:
 1. Full Precomputed Dataset Mode (reads ``account_scores.parquet``, ``transaction_scores.parquet``,
