@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import sys
 from datetime import datetime, timedelta
@@ -21,12 +22,9 @@ import duckdb
 import networkx as nx
 import numpy as np
 import pandas as pd
-import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 import streamlit.components.v1 as components
-from matplotlib import colormaps
-from matplotlib.colors import to_hex
 from pyvis.network import Network
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,7 +41,6 @@ except Exception:
 PROC = Path(os.environ.get("AML_PROCESSED_DIR", ROOT / "data" / "processed"))
 MODELS = Path(os.environ.get("AML_MODELS_DIR", ROOT / "models"))
 TABLES = Path(os.environ.get("AML_TABLES_DIR", ROOT / "reports" / "tables"))
-ANOMALY_CMAP, SCORE_CMAP = colormaps["YlOrRd"], colormaps["coolwarm"]
 
 USD_TO_INR = 84.0
 
@@ -202,7 +199,7 @@ def _generate_demo_bundle() -> dict:
         })
         txn_id += 1
 
-    for _ in range(36):
+    for _ in range(32):
         u, v = rng.choice(acc_ids, size=2, replace=False)
         amt = float(np.round(rng.lognormal(mean=7.4, sigma=0.9), 2))
         hrs = int(rng.integers(1, 360))
@@ -336,7 +333,7 @@ def short(acc: str) -> str:
     return load_tables()["alias"].get(acc, acc)
 
 
-# --------------------------------------------------------------------------- network (Clean & Easy View)
+# --------------------------------------------------------------------------- network (Radial Constellation Graph)
 def _fallback_ego_subgraph(tx_df: pd.DataFrame, acc: str, k: int, start, end, max_nodes: int) -> nx.MultiDiGraph:
     sub = tx_df[(tx_df["timestamp"] >= pd.Timestamp(start)) & (tx_df["timestamp"] <= pd.Timestamp(end))].copy()
     sub = sub[sub["src"] != sub["dst"]]
@@ -386,7 +383,7 @@ def ego_graph(acc: str, k: int, start, end, max_nodes: int) -> nx.MultiDiGraph:
 def build_network_html(
     _g: nx.MultiDiGraph, centre: str, key: tuple, show_truth: bool, dark_mode: bool, ccy_mode: str, clean_view: bool = True
 ) -> str:
-    """Clean, easy-to-read interactive network graph with clear labels and zero clutter."""
+    """Unique Radial Constellation Graph with glowing halos, pinned center hub, and curved money-flow arcs."""
     g, tabs = _g, load_tables()
     acc = tabs["accounts"]
     con = tabs["con"]
@@ -407,8 +404,7 @@ def build_network_html(
         flow[v] += d["amt_usd"]
         pairs.setdefault((u, v), []).append(d)
 
-    # In Clean View, keep only top 16 highest-value/highest-risk connections so the graph stays super readable
-    if clean_view and len(pairs) > 16:
+    if clean_view and len(pairs) > 15:
         ranked_pairs = sorted(
             pairs.items(),
             key=lambda kv: (
@@ -417,30 +413,30 @@ def build_network_html(
                 sum(i["amt_usd"] for i in kv[1]),
             ),
             reverse=True,
-        )[:16]
+        )[:15]
         pairs = dict(ranked_pairs)
         active_nodes = {centre} | {n for (u, v) in pairs for n in (u, v)}
     else:
         active_nodes = set(g.nodes)
 
     max_flow = max((flow[n] for n in active_nodes), default=1.0) or 1.0
-    bg_col = "#111827" if dark_mode else "#ffffff"
+    bg_col = "#090d16" if dark_mode else "#f8fafc"
     font_col = "#f8fafc" if dark_mode else "#0f172a"
 
-    net = Network(height="460px", width="100%", directed=True, notebook=False,
+    net = Network(height="500px", width="100%", directed=True, notebook=False,
                   cdn_resources="in_line", bgcolor=bg_col, font_color=font_col)
     net.set_options(json.dumps({
         "physics": {
             "enabled": True,
-            "repulsion": {
-                "nodeDistance": 210,
-                "centralGravity": 0.12,
-                "springLength": 210,
-                "springConstant": 0.04,
-                "damping": 0.35,
+            "barnesHut": {
+                "gravitationalConstant": -6000,
+                "centralGravity": 0.15,
+                "springLength": 220,
+                "springConstant": 0.03,
+                "damping": 0.45,
+                "avoidOverlap": 0.9,
             },
-            "solver": "repulsion",
-            "stabilization": {"iterations": 200},
+            "stabilization": {"iterations": 250},
         },
         "nodes": {
             "font": {
@@ -448,13 +444,22 @@ def build_network_html(
                 "face": "Inter, system-ui, sans-serif",
                 "strokeWidth": 4,
                 "strokeColor": bg_col,
+                "vadjust": -34,
             },
+            "shadow": {"enabled": True, "size": 16, "x": 0, "y": 4},
         },
-        "interaction": {"hover": True, "tooltipDelay": 50, "navigationButtons": False, "zoomView": True},
+        "interaction": {"hover": True, "tooltipDelay": 40, "navigationButtons": False, "zoomView": True},
         "edges": {
-            "smooth": {"type": "curvedCW", "roundness": 0.18},
-            "arrows": {"to": {"enabled": True, "scaleFactor": 0.75}},
-            "font": {"size": 11, "align": "middle", "strokeWidth": 3, "strokeColor": bg_col},
+            "smooth": {"type": "curvedCW", "roundness": 0.22},
+            "arrows": {"to": {"enabled": True, "scaleFactor": 0.8}},
+            "font": {
+                "size": 11,
+                "face": "Inter, sans-serif",
+                "align": "top",
+                "strokeWidth": 3,
+                "strokeColor": bg_col,
+            },
+            "shadow": {"enabled": True, "size": 8, "x": 0, "y": 2},
         },
     }))
 
@@ -463,36 +468,68 @@ def build_network_html(
         if show_truth else set()
     )
 
-    for n in active_nodes:
+    # Arrange surrounding nodes in clean concentric rings around the pinned central target account
+    other_nodes = [n for n in active_nodes if n != centre]
+    other_nodes.sort(key=lambda n: flow[n], reverse=True)
+
+    for idx, n in enumerate([centre] + other_nodes):
         row = acc.loc[n] if n in acc.index else None
         a_score = float(row["anomaly_score"]) if row is not None and pd.notna(row["anomaly_score"]) else 0.0
-        size = 18 + 16 * np.log1p(flow[n]) / np.log1p(max_flow)
+        size = 20 + 14 * np.log1p(flow[n]) / np.log1p(max_flow)
         is_c = n == centre
         flow_str = format_money(flow[n], ccy_mode)
+        bank_tag = n.partition("_")[0]
+
         title = (
-            f"<b>{short(n)}</b><br>Account ID: {n}<br>Anomaly Score: {a_score:.3f}<br>"
-            f"Total Flow: {flow_str}"
+            f"<div style='font-family:Inter,sans-serif;padding:4px;'>"
+            f"<b style='font-size:14px;'>{short(n)}</b> <span style='opacity:0.7;'>({bank_tag})</span><br>"
+            f"ID: <code>{n}</code><br>"
+            f"Anomaly Score: <b>{a_score:.3f}</b><br>"
+            f"Graph Volume: <b>{flow_str}</b>"
         )
         if row is not None:
-            title += f"<br>AI Risk Score: {row['max_supervised_score']*100:.1f}%"
+            title += f"<br>Supervised AI Risk: <b>{row['max_supervised_score']*100:.1f}%</b>"
+        title += "</div>"
 
         if is_c:
-            node_bg, border = "#eab308", "#0f172a" if not dark_mode else "#ffffff"
+            node_bg, border, glow = "#facc15", "#ffffff" if dark_mode else "#0f172a", "rgba(250, 204, 21, 0.75)"
+            x_pos, y_pos, fixed = 0, 0, True
+            shape = "star"
         elif a_score >= 0.75 or n in illicit_nodes:
-            node_bg, border = "#ef4444", "#991b1b"
+            node_bg, border, glow = "#ef4444", "#fca5a5", "rgba(239, 68, 68, 0.65)"
+            angle = (2 * math.pi * (idx - 1)) / max(1, len(other_nodes))
+            radius = 230 if idx % 2 == 1 else 310
+            x_pos, y_pos, fixed = int(radius * math.cos(angle)), int(radius * math.sin(angle)), False
+            shape = "dot"
         elif a_score >= 0.40:
-            node_bg, border = "#f59e0b", "#b45309"
+            node_bg, border, glow = "#f59e0b", "#fde68a", "rgba(245, 158, 11, 0.55)"
+            angle = (2 * math.pi * (idx - 1)) / max(1, len(other_nodes))
+            radius = 250
+            x_pos, y_pos, fixed = int(radius * math.cos(angle)), int(radius * math.sin(angle)), False
+            shape = "dot"
         else:
-            node_bg, border = "#22c55e", "#15803d"
+            node_bg, border, glow = "#22c55e", "#86efac", "rgba(34, 197, 94, 0.50)"
+            angle = (2 * math.pi * (idx - 1)) / max(1, len(other_nodes))
+            radius = 270
+            x_pos, y_pos, fixed = int(radius * math.cos(angle)), int(radius * math.sin(angle)), False
+            shape = "dot"
 
         net.add_node(
             n,
-            label=short(n),
+            label=f"{short(n)}\n[{bank_tag}]",
             title=title,
-            size=size * (1.3 if is_c else 1.0),
-            shape="star" if is_c else "dot",
-            color={"background": node_bg, "border": border},
-            borderWidth=3 if is_c else 2,
+            x=x_pos,
+            y=y_pos,
+            fixed=fixed,
+            size=size * (1.35 if is_c else 1.0),
+            shape=shape,
+            color={
+                "background": node_bg,
+                "border": border,
+                "highlight": {"background": "#3b82f6", "border": "#ffffff"},
+            },
+            shadow={"enabled": True, "color": glow, "size": 20, "x": 0, "y": 0},
+            borderWidth=3,
         )
 
     for (u, v), items in pairs.items():
@@ -501,11 +538,11 @@ def build_network_html(
         top = max(scores)
         dets = {txn_det[i["txn_id"]] for i in items if i["txn_id"] in txn_det}
         amt_lbl = format_money(total, ccy_mode)
-        title = f"<b>{short(u)} &rarr; {short(v)}</b><br>{len(items)} txn(s) &middot; {amt_lbl}<br>Max Risk: {top*100:.1f}%"
+        title = f"<b>{short(u)} &rarr; {short(v)}</b><br>{len(items)} transfer(s) &middot; <b>{amt_lbl}</b><br>Peak Risk: {top*100:.1f}%"
         if dets:
-            title += "<br>Pattern: " + ", ".join(FINDING_STYLES[d][0] for d in sorted(dets))
+            title += "<br>Pattern: <b>" + ", ".join(FINDING_STYLES[d][0] for d in sorted(dets)) + "</b>"
 
-        edge_col = "#ef4444" if top >= 0.75 else ("#eab308" if top >= 0.45 else "#3b82f6")
+        edge_col = "#ef4444" if top >= 0.75 else ("#eab308" if top >= 0.45 else "#38bdf8" if dark_mode else "#3b82f6")
         kw: dict = {}
         if dets:
             first = sorted(dets)[0]
@@ -513,8 +550,8 @@ def build_network_html(
         net.add_edge(
             u, v,
             label=amt_lbl,
-            width=2.0 + 3.0 * np.log1p(total) / np.log1p(max(1.0, max_flow)),
-            color=edge_col,
+            width=2.2 + 3.2 * np.log1p(total) / np.log1p(max(1.0, max_flow)),
+            color={"color": edge_col, "highlight": "#facc15", "hover": "#facc15"},
             title=title,
             **kw,
         )
@@ -638,7 +675,7 @@ def build_pulse_gauge(safety_score: int, dark_mode: bool) -> go.Figure:
         gauge={
             "shape": "angular",
             "axis": {"range": [0, 100], "visible": False},
-            "bar": {"color": "#ffffff" if dark_mode else "#0f172a", "thickness": 0.12},
+            "bar": {"color": "#facc15" if dark_mode else "#0f172a", "thickness": 0.14},
             "bgcolor": "rgba(0,0,0,0)",
             "borderwidth": 0,
             "steps": [
@@ -671,7 +708,7 @@ def sparkline_svg(values: list[float], color: str, kind: str = "bar") -> str:
         gap = w / n
         rects = "".join(
             f'<rect x="{i * gap:.1f}" y="{h - max(3.0, val * (h - 4)):.1f}" '
-            f'width="{bw:.1f}" height="{max(3.0, val * (h - 4)):.1f}" rx="1.5" fill="{color}" opacity="0.82"/>'
+            f'width="{bw:.1f}" height="{max(3.0, val * (h - 4)):.1f}" rx="1.5" fill="{color}" opacity="0.85"/>'
             for i, val in enumerate(norm)
         )
         return f'<svg width="100%" height="{h}" viewBox="0 0 {w} {h}" preserveAspectRatio="none">{rects}</svg>'
@@ -682,7 +719,7 @@ def sparkline_svg(values: list[float], color: str, kind: str = "bar") -> str:
     area_pts = f"0,{h} {pts} {w},{h}"
     return (
         f'<svg width="100%" height="{h}" viewBox="0 0 {w} {h}" preserveAspectRatio="none">'
-        f'<polygon points="{area_pts}" fill="{color}" opacity="0.16"/>'
+        f'<polygon points="{area_pts}" fill="{color}" opacity="0.18"/>'
         f'<polyline fill="none" stroke="{color}" stroke-width="2.2" points="{pts}"/></svg>'
     )
 
@@ -745,7 +782,7 @@ def sankey(_con, acc: str, start, end, dark_mode: bool, ccy_mode: str, per_level
 
     labels: dict[str, int] = {}
     src_i, dst_i, vals, link_col = [], [], [], []
-    IN_COL, OUT_COL = "rgba(59,130,246,0.35)", "rgba(234,179,8,0.40)"
+    IN_COL, OUT_COL = "rgba(59,130,246,0.38)", "rgba(234,179,8,0.42)"
 
     def nid(key: str) -> int:
         return labels.setdefault(key, len(labels))
@@ -791,23 +828,25 @@ def sankey(_con, acc: str, start, end, dark_mode: bool, ccy_mode: str, per_level
     return style_fig(fig, 440, dark_mode)
 
 
-# --------------------------------------------------------------------------- Flux Glassmorphic CSS (Fixed Dark Mode)
+# --------------------------------------------------------------------------- Bulletproof Dark & Light Mode CSS
 def get_flux_css(dark_mode: bool) -> str:
     if dark_mode:
         app_bg = (
-            "radial-gradient(circle at 52% 24%, rgba(234, 179, 8, 0.24), transparent 36%), "
-            "radial-gradient(circle at 20% 70%, rgba(59, 130, 246, 0.28), transparent 42%), "
+            "radial-gradient(circle at 52% 22%, rgba(234, 179, 8, 0.22), transparent 36%), "
+            "radial-gradient(circle at 18% 68%, rgba(59, 130, 246, 0.28), transparent 42%), "
             "radial-gradient(circle at 82% 72%, rgba(34, 197, 94, 0.22), transparent 40%), "
-            "#0b0f19"
+            "#070b14"
         )
-        glass_bg = "rgba(17, 24, 39, 0.78)"
-        glass_border = "rgba(255, 255, 255, 0.12)"
-        sidebar_bg = "#0f172a"
+        solid_bg = "#070b14"
+        glass_bg = "rgba(15, 23, 42, 0.84)"
+        glass_border = "rgba(255, 255, 255, 0.14)"
+        sidebar_bg = "#0b1120"
         text_primary = "#f8fafc"
         text_muted = "#cbd5e1"
-        pill_bg = "rgba(30, 41, 59, 0.90)"
+        pill_bg = "rgba(30, 41, 59, 0.92)"
         tab_active_bg = "#facc15"
         tab_active_fg = "#0f172a"
+        input_bg = "#1e293b"
     else:
         app_bg = (
             "radial-gradient(circle at 54% 26%, rgba(250, 204, 21, 0.34), transparent 36%), "
@@ -815,20 +854,29 @@ def get_flux_css(dark_mode: bool) -> str:
             "radial-gradient(circle at 78% 72%, rgba(134, 239, 172, 0.32), transparent 40%), "
             "#f5f6f8"
         )
-        glass_bg = "rgba(255, 255, 255, 0.80)"
-        glass_border = "rgba(255, 255, 255, 0.94)"
+        solid_bg = "#f5f6f8"
+        glass_bg = "rgba(255, 255, 255, 0.82)"
+        glass_border = "rgba(255, 255, 255, 0.95)"
         sidebar_bg = "#ffffff"
         text_primary = "#0f172a"
         text_muted = "#64748b"
-        pill_bg = "rgba(255, 255, 255, 0.88)"
+        pill_bg = "rgba(255, 255, 255, 0.90)"
         tab_active_bg = "#0f172a"
         tab_active_fg = "#ffffff"
+        input_bg = "#ffffff"
 
     return f"""
     <style>
-    /* Force background across all Streamlit root containers so Dark Mode toggle works reliably */
-    html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {{
-        background: {app_bg} !important;
+    /* Override every Streamlit wrapper container so Dark Mode switches instantaneously */
+    html, body, .stApp,
+    [data-testid="stAppViewContainer"],
+    [data-testid="stAppViewContainer"] > section,
+    [data-testid="stMain"],
+    [data-testid="stMainBlockContainer"],
+    [data-testid="stBottom"],
+    .main {{
+        background-color: {solid_bg} !important;
+        background-image: {app_bg} !important;
         background-attachment: fixed !important;
         color: {text_primary} !important;
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
@@ -837,18 +885,22 @@ def get_flux_css(dark_mode: bool) -> str:
     header[data-testid="stHeader"] {{background: transparent !important;}}
 
     /* Sidebar */
-    [data-testid="stSidebar"], [data-testid="stSidebar"] > div:first-child {{
+    [data-testid="stSidebar"],
+    [data-testid="stSidebar"] > div:first-child,
+    [data-testid="stSidebarContent"] {{
+        background-color: {sidebar_bg} !important;
         background: {sidebar_bg} !important;
         border-right: 1px solid {glass_border} !important;
     }}
     [data-testid="stSidebar"] label, [data-testid="stSidebar"] p, [data-testid="stSidebar"] span,
-    [data-testid="stSidebar"] h1, [data-testid="stSidebar"] h2, [data-testid="stSidebar"] h3 {{
+    [data-testid="stSidebar"] h1, [data-testid="stSidebar"] h2, [data-testid="stSidebar"] h3,
+    [data-testid="stSidebar"] div {{
         color: {text_primary} !important;
     }}
-    [data-testid="stSidebar"] input {{
-        background-color: {glass_bg} !important;
+    [data-testid="stSidebar"] input,
+    [data-testid="stSidebar"] [data-baseweb="input"] {{
+        background-color: {input_bg} !important;
         color: {text_primary} !important;
-        border: 1px solid rgba(148, 163, 184, 0.4) !important;
         border-radius: 10px !important;
     }}
 
@@ -878,7 +930,7 @@ def get_flux_css(dark_mode: bool) -> str:
         border: 1px solid {glass_border} !important;
         border-radius: 20px;
         padding: 18px 20px 14px;
-        box-shadow: 0 8px 28px rgba(15, 23, 42, 0.08);
+        box-shadow: 0 8px 28px rgba(0, 0, 0, 0.14);
         height: 100%;
     }}
     .flux-card-top {{display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;}}
@@ -916,7 +968,7 @@ def get_flux_css(dark_mode: bool) -> str:
     .chk-row {{
         display: flex; justify-content: space-between; align-items: center;
         padding: 9px 12px; border-radius: 12px; margin-bottom: 7px;
-        background: rgba(148, 163, 184, 0.14); font-size: 0.84rem;
+        background: rgba(148, 163, 184, 0.16); font-size: 0.84rem;
         color: {text_primary} !important;
     }}
     .status-tag {{font-size: 0.70rem; font-weight: 700; padding: 3px 10px; border-radius: 999px;}}
@@ -924,10 +976,10 @@ def get_flux_css(dark_mode: bool) -> str:
     .panel-sub {{font-size: 0.84rem; color: {text_muted} !important; margin-bottom: 8px;}}
     .net-legend {{
         display: flex; flex-wrap: wrap; gap: 18px; font-size: 0.78rem;
-        color: {text_muted} !important; padding: 8px 14px; border-radius: 12px;
-        background: {glass_bg}; border: 1px solid {glass_border}; margin-top: 6px;
+        color: {text_muted} !important; padding: 9px 16px; border-radius: 14px;
+        background: {glass_bg}; border: 1px solid {glass_border}; margin-top: 8px;
     }}
-    iframe {{border-radius: 18px; border: 1px solid {glass_border};}}
+    iframe {{border-radius: 20px; border: 1px solid {glass_border}; box-shadow: 0 8px 24px rgba(0,0,0,0.12);}}
     </style>
     """
 
@@ -1049,7 +1101,7 @@ def main() -> None:
 
         st.sidebar.markdown("## Graph Filters")
         k = st.sidebar.slider("Hop depth", 1, 3, 1, help="1-hop shows direct connections cleanly; 2-3 hops expands wider rings.")
-        clean_view = st.sidebar.toggle("Simplified Clean Graph", value=True, help="Keep top 16 key flows so the graph stays easy to read.")
+        clean_view = st.sidebar.toggle("Simplified Clean Graph", value=True, help="Keep top 15 key flows so the graph stays easy to read.")
         t_min = pd.Timestamp(tabs["t_min"]).to_pydatetime()
         t_max = pd.Timestamp(tabs["t_max"]).to_pydatetime()
         start, end = st.sidebar.slider(
@@ -1174,22 +1226,23 @@ def main() -> None:
             unsafe_allow_html=True,
         )
 
-        # --- Clean Interactive Transaction Network
-        panel("Interactive Transaction Network", f"{k}-hop neighbourhood ({start:%b %d} to {end:%b %d}) — drag nodes or hover for details")
+        # --- Glowing Constellation Interactive Transaction Network
+        panel("Interactive Constellation Network", f"{k}-hop neighbourhood ({start:%b %d} to {end:%b %d}) — pinned central hub, drag or hover any node")
         g = ego_graph(acc, k, start, end, int(max_nodes))
         if g.number_of_edges() > 0:
             components.html(
                 build_network_html(g, acc, (acc, k, start, end, int(max_nodes), clean_view), show_truth, dark_mode, ccy_mode, clean_view),
-                height=480,
+                height=520,
                 scrolling=False,
             )
             st.markdown(
                 '<div class="net-legend">'
-                '<span>&#11088; <b>Selected Account</b></span>'
-                '<span>&#128308; <b>High-Risk / Suspicious Node</b></span>'
-                '<span>&#128994; <b>Normal / Safe Node</b></span>'
-                '<span><b style="color:#ef4444;">&rarr; Red Arrow:</b> Flagged / High-Risk Transfer</span>'
-                '<span><b style="color:#3b82f6;">&rarr; Blue Arrow:</b> Normal Transfer</span>'
+                '<span>&#11088; <b>Pinned Target Hub</b></span>'
+                '<span>&#128308; <b>High-Risk Account</b></span>'
+                '<span>&#128993; <b>Elevated / Watchlist</b></span>'
+                '<span>&#128994; <b>Normal Account</b></span>'
+                '<span><b style="color:#ef4444;">&rarr; Red Arc:</b> Suspicious Flow</span>'
+                '<span><b style="color:#38bdf8;">&rarr; Blue Arc:</b> Normal Flow</span>'
                 '</div>',
                 unsafe_allow_html=True,
             )
@@ -1341,14 +1394,15 @@ def main() -> None:
                     },
                 )
             with col_net:
-                st.markdown("**Uploaded Statement Network Graph**")
-                bg_c = "#111827" if dark_mode else "#ffffff"
+                st.markdown("**Uploaded Statement Constellation Graph**")
+                bg_c = "#090d16" if dark_mode else "#f8fafc"
                 fg_c = "#f8fafc" if dark_mode else "#0f172a"
                 unet = Network(height="380px", width="100%", directed=True, notebook=False,
                                cdn_resources="in_line", bgcolor=bg_c, font_color=fg_c)
                 unet.set_options(json.dumps({
-                    "physics": {"repulsion": {"nodeDistance": 180, "springLength": 180}, "solver": "repulsion"},
-                    "nodes": {"font": {"size": 14, "strokeWidth": 3, "strokeColor": bg_c}},
+                    "physics": {"barnesHut": {"gravitationalConstant": -4500, "springLength": 180, "avoidOverlap": 0.9}},
+                    "nodes": {"font": {"size": 14, "strokeWidth": 3, "strokeColor": bg_c}, "shadow": {"enabled": True, "size": 14}},
+                    "edges": {"smooth": {"type": "curvedCW", "roundness": 0.2}},
                     "interaction": {"navigationButtons": False},
                 }))
                 risk_lookup = dict(zip(res_df["Account ID"], res_df["Risk Score (%)"]))
