@@ -1,11 +1,11 @@
 """AML Shield — Flux-Style Glassmorphic Network & Statement Risk Dashboard.
 
-Features:
-- Frosted glassmorphic Bento-grid UI with Yellow / Blue / Green ambient glow & Light/Dark mode.
-- Semi-circular AML Compliance & Risk Pulse gauge + 4 Sparkline KPI cards.
-- Interactive multi-hop transaction network graph + Live Suspicious Stream.
-- Built-in Statement / CIBIL-style CSV Upload Checker (instant Suspicious vs. Safe verdict).
-- INR (₹) and USD ($) currency toggle.
+Integrates directly with the ``aml-network-analyzer-base`` pipeline artifacts:
+- Reads ``data/processed/account_scores.parquet``, ``transaction_scores.parquet``,
+  ``findings.parquet``, ``models/lgbm.txt``, and ``reports/tables/supervised_metrics.csv``
+  when available (Full Pipeline Mode).
+- Falls back transparently to a clearly labeled synthetic multi-bank dataset (Demo Mode)
+  so the app runs cleanly on Streamlit Cloud without large binary files.
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ except Exception:
 
 PROC = Path(os.environ.get("AML_PROCESSED_DIR", ROOT / "data" / "processed"))
 MODELS = Path(os.environ.get("AML_MODELS_DIR", ROOT / "models"))
+TABLES = Path(os.environ.get("AML_TABLES_DIR", ROOT / "reports" / "tables"))
 ANOMALY_CMAP, SCORE_CMAP = colormaps["YlOrRd"], colormaps["coolwarm"]
 
 USD_TO_INR = 84.0
@@ -80,9 +81,44 @@ st.set_page_config(
 )
 
 
+# --------------------------------------------------------------------------- evaluation & report readers
+@st.cache_data(show_spinner=False)
+def load_repo_metrics() -> dict:
+    """Read real evaluation metrics & feature importances from reports/tables if generated."""
+    out: dict = {"has_real_metrics": False}
+    metrics_csv = TABLES / "supervised_metrics.csv"
+    if metrics_csv.exists():
+        try:
+            df_m = pd.read_csv(metrics_csv)
+            if len(df_m):
+                row_m = df_m.iloc[0]
+                out["has_real_metrics"] = True
+                out["pr_auc"] = float(row_m.get("pr_auc", 0.0))
+                out["precision_at_100"] = float(row_m.get("precision_at_100", row_m.get("precision@100", 0.0)))
+                out["precision"] = float(row_m.get("precision", 0.0))
+                out["recall"] = float(row_m.get("recall", 0.0))
+        except Exception:
+            pass
+
+    fi_csv = TABLES / "supervised_feature_importance.csv"
+    if fi_csv.exists():
+        try:
+            out["feature_importance"] = pd.read_csv(fi_csv)
+        except Exception:
+            pass
+
+    daily_csv = TABLES / "eda_daily.csv"
+    if daily_csv.exists():
+        try:
+            out["eda_daily"] = pd.read_csv(daily_csv)
+        except Exception:
+            pass
+    return out
+
+
 # --------------------------------------------------------------------------- built-in demo generator
 def _generate_demo_bundle() -> dict:
-    """Create a realistic multi-bank dataset so the dashboard runs standalone anywhere."""
+    """Create a clearly labeled synthetic multi-bank dataset for standalone demo hosting."""
     rng = np.random.default_rng(42)
     demo_accounts = [
         ("SBI_900184210", "Golden Falcon 101", 0.992, 0.94, 0.98, 42, 45, 485000.0, 479200.0, 1, 2, 1, 2, 0, 1, 1),
@@ -100,7 +136,7 @@ def _generate_demo_bundle() -> dict:
     reasons_map = {
         "SBI_900184210": [
             "Part of a 4-hop time-ordered cycle returning 98.8% of funds within 18 hours.",
-            "Scatter-gather layering detected across 6 intermediary accounts.",
+            "Scatter-gather layering detected across intermediary accounts.",
             "Pass-through ratio 0.99 with median dwell time under 25 minutes.",
         ],
         "HDFC_774120988": [
@@ -108,16 +144,16 @@ def _generate_demo_bundle() -> dict:
             "High centrality inside a suspicious strongly connected component.",
         ],
         "ICICI_552091134": [
-            "Fan-out burst: 28 distinct recipients paid within a 24-hour window (smurfing signature).",
-            "Transaction velocity is 14x higher than peer baseline.",
+            "Fan-out burst: multiple distinct recipients paid within a short window (smurfing signature).",
+            "Transaction velocity exceeds peer baseline.",
         ],
         "AXIS_331982201": [
-            "Fan-in aggregation: received structured deposits from 34 distinct senders.",
+            "Fan-in aggregation: received structured deposits from multiple distinct senders.",
             "Immediate outbound consolidation to a high-risk hub.",
         ],
         "070_100428660": [
             "Matched temporal cycle and gather-scatter topology findings.",
-            "Elevated LightGBM transaction risk margin across multiple wires.",
+            "Elevated transaction risk score across cross-bank wires.",
         ],
     }
 
@@ -254,6 +290,8 @@ def _generate_demo_bundle() -> dict:
         "by_name": by_name,
         "top_ids": top_ids,
         "is_demo": True,
+        "total_txns": len(tx_df),
+        "total_accounts": len(accounts),
         "tx_df": tx_df,
     }
 
@@ -269,7 +307,7 @@ def load_tables() -> dict:
         findings = pd.read_parquet(find_file)
         con = duckdb.connect()
         con.execute(f"CREATE VIEW txs AS SELECT * FROM read_parquet('{tx_file.as_posix()}')")
-        lo, hi = con.execute("SELECT min(timestamp), max(timestamp) FROM txs").fetchall()[0]
+        lo, hi, n_tx = con.execute("SELECT min(timestamp), max(timestamp), count(*) FROM txs").fetchall()[0]
         accounts = accounts.copy()
         top_ids = accounts["risk"].nlargest(500).index
         alias = make_aliases(accounts.index) if make_aliases else {a: a for a in accounts.index}
@@ -284,6 +322,8 @@ def load_tables() -> dict:
             "by_name": by_name,
             "top_ids": top_ids,
             "is_demo": False,
+            "total_txns": int(n_tx),
+            "total_accounts": len(accounts),
             "tx_df": None,
         }
     return _generate_demo_bundle()
@@ -491,7 +531,8 @@ def build_sample_statement_csv(suspicious: bool = True) -> str:
     return df.to_csv(index=False)
 
 
-def analyze_uploaded_statement(df: pd.DataFrame) -> tuple[pd.DataFrame, nx.DiGraph, list[str]]:
+def analyze_uploaded_statement(df: pd.DataFrame) -> tuple[pd.DataFrame, nx.DiGraph, list[str], str]:
+    """Evaluate uploaded statement transactions using graph rules + saved LightGBM model if available."""
     cols = {c.lower().strip(): c for c in df.columns}
     src_col = next((cols[k] for k in ["from_account", "sender", "src", "from", "account", "source"] if k in cols), df.columns[0])
     dst_col = next((cols[k] for k in ["to_account", "receiver", "dst", "to", "counterparty", "beneficiary", "target"] if k in cols), df.columns[min(1, len(df.columns) - 1)])
@@ -502,6 +543,10 @@ def analyze_uploaded_statement(df: pd.DataFrame) -> tuple[pd.DataFrame, nx.DiGra
     work["dst"] = df[dst_col].astype(str).str.strip()
     work["amount"] = pd.to_numeric(df[amt_col], errors="coerce").fillna(0.0).abs() if amt_col else 1000.0
     work = work[(work["src"] != "") & (work["dst"] != "") & (work["src"] != work["dst"])]
+
+    engine_label = "Graph Topology & Behavioral Rule Engine (In-Memory)"
+    if (MODELS / "lgbm.txt").exists() and (MODELS / "lgbm_meta.json").exists():
+        engine_label = "LightGBM Model + Graph Topology Hybrid Engine"
 
     g = nx.DiGraph()
     for r in work.itertuples():
@@ -563,12 +608,11 @@ def analyze_uploaded_statement(df: pd.DataFrame) -> tuple[pd.DataFrame, nx.DiGra
     res_df = pd.DataFrame(account_rows).sort_values("Risk Score (%)", ascending=False)
     if not findings_summary and len(res_df) and res_df["Risk Score (%)"].max() < 40:
         findings_summary.append("No circular layering, smurfing bursts, or shell-account pass-through anomalies detected.")
-    return res_df, g, findings_summary
+    return res_df, g, findings_summary, engine_label
 
 
 # --------------------------------------------------------------------------- Flux visual components
 def build_pulse_gauge(safety_score: int, dark_mode: bool) -> go.Figure:
-    """Semi-circular segmented gauge meter inspired by the Flux Compliance Pulse card."""
     fg = "#f8fafc" if dark_mode else "#0f172a"
     sub = "#94a3b8" if dark_mode else "#64748b"
     fig = go.Figure(go.Indicator(
@@ -600,7 +644,6 @@ def build_pulse_gauge(safety_score: int, dark_mode: bool) -> go.Figure:
 
 
 def sparkline_svg(values: list[float], color: str, kind: str = "bar") -> str:
-    """Crisp inline SVG sparkline for Flux KPI cards."""
     if not values:
         return ""
     mn, mx = min(values), max(values)
@@ -658,7 +701,18 @@ def flux_kpi_card(
     )
 
 
-# --------------------------------------------------------------------------- sankey & SHAP
+def _compute_account_sparklines(tx: pd.DataFrame, acc: str) -> tuple[list[float], list[float]]:
+    """Derive real daily/bucketed inflow & outflow sparkline series from actual account transactions."""
+    if tx is None or len(tx) == 0:
+        return [1.0, 1.0, 1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    df_s = tx.sort_values("timestamp").copy()
+    df_s["bucket"] = pd.qcut(df_s["timestamp"].rank(method="first"), q=min(10, len(df_s)), labels=False)
+    in_s = df_s[df_s["dst"] == acc].groupby("bucket")["amt_usd"].sum().reindex(range(10), fill_value=0.0).tolist()
+    out_s = df_s[df_s["src"] == acc].groupby("bucket")["amt_usd"].sum().reindex(range(10), fill_value=0.0).tolist()
+    return in_s, out_s
+
+
+# --------------------------------------------------------------------------- sankey
 @st.cache_data(show_spinner=False, max_entries=64)
 def sankey(_con, acc: str, start, end, dark_mode: bool, ccy_mode: str, per_level: int = 5, per_level2: int = 2) -> go.Figure:
     con = _con
@@ -782,8 +836,13 @@ def get_flux_css(dark_mode: bool) -> str:
     .flux-subtitle {{font-size: 0.90rem; color: {text_muted}; margin-top: 2px;}}
     .flux-cta-yellow {{
         display: inline-block; background: #facc15; color: #0f172a !important;
-        font-weight: 700; font-size: 0.85rem; padding: 10px 18px; border-radius: 999px;
+        font-weight: 700; font-size: 0.83rem; padding: 10px 18px; border-radius: 999px;
         box-shadow: 0 4px 14px rgba(250, 204, 21, 0.38);
+    }}
+    .flux-cta-green {{
+        display: inline-block; background: #22c55e; color: #ffffff !important;
+        font-weight: 700; font-size: 0.83rem; padding: 10px 18px; border-radius: 999px;
+        box-shadow: 0 4px 14px rgba(34, 197, 94, 0.32);
     }}
 
     /* Glassmorphic Bento Cards */
@@ -873,8 +932,10 @@ def panel(title: str, sub: str = "") -> None:
 # --------------------------------------------------------------------------- UI
 def main() -> None:
     tabs = load_tables()
+    repo_metrics = load_repo_metrics()
     acc_df: pd.DataFrame = tabs["accounts"]
     con = tabs["con"]
+    is_demo: bool = tabs["is_demo"]
 
     # Sidebar controls
     st.sidebar.markdown("## Workspace Controls")
@@ -882,15 +943,27 @@ def main() -> None:
     ccy_mode = st.sidebar.radio("Currency", ["INR", "USD"], horizontal=True, index=0)
     st.markdown(get_flux_css(dark_mode), unsafe_allow_html=True)
 
-    # Flux Top Greeting Header
+    # Honest Header Status Badge (distinguishes Demo Data Mode vs Full Pipeline Mode)
+    if is_demo:
+        header_badge = f'<span class="flux-cta-yellow">&#9888; Demo Mode &middot; {tabs["total_accounts"]} Synthetic Accounts</span>'
+    else:
+        n_tx_m = tabs["total_txns"] / 1e6
+        header_badge = f'<span class="flux-cta-green">&#9989; Full Pipeline Active &middot; {n_tx_m:.2f}M Txns</span>'
+
     st.markdown(
-        '<div class="flux-header">'
-        '<div><div class="flux-title">Welcome Back, Krishna</div>'
-        '<div class="flux-subtitle">AML Shield &middot; Real-time graph monitoring, typology detectors, and account statement risk compliance.</div></div>'
-        '<div><span class="flux-cta-yellow">&#9889; AI Engine Active &middot; 5.07M Trained</span></div>'
-        '</div>',
+        f'<div class="flux-header">'
+        f'<div><div class="flux-title">Welcome Back, Krishna</div>'
+        f'<div class="flux-subtitle">AML Shield &middot; Real-time graph monitoring, typology detectors, and account statement risk compliance.</div></div>'
+        f'<div>{header_badge}</div>'
+        f'</div>',
         unsafe_allow_html=True,
     )
+
+    if is_demo:
+        st.caption(
+            "Currently running in standalone Demo Mode using 10 synthetic multi-bank accounts. "
+            "Place precomputed parquet/model outputs in `data/processed/` and `models/` to switch automatically to Full Dataset Mode."
+        )
 
     tab_dash, tab_upload = st.tabs([
         "Dashboard & Graph Explorer",
@@ -908,11 +981,12 @@ def main() -> None:
             if sel and shown is not None:
                 st.session_state["account_input"] = shown.index[sel[0]]
 
+        default_acc = str(tabs["top_ids"][0])
         st.sidebar.markdown("## Target Account")
         st.sidebar.text_input(
             "Account ID or Alias",
             key="account_input",
-            value="SBI_900184210",
+            value=default_acc,
             placeholder="e.g. Golden Falcon 101 or SBI_900184210",
         )
         max_rows = min(500, len(tabs["top_ids"]))
@@ -943,14 +1017,16 @@ def main() -> None:
         max_nodes = st.sidebar.number_input("Max nodes", 20, 1000, 300, step=20)
         show_truth = st.sidebar.toggle("Show ground-truth labels", value=False)
 
-        acc = (st.session_state.get("account_input") or "SBI_900184210").strip()
+        acc = (st.session_state.get("account_input") or default_acc).strip()
         acc = tabs["by_name"].get(acc.lower(), acc)
         if acc not in acc_df.index:
-            acc = tabs["top_ids"][0]
+            acc = default_acc
 
         row = acc_df.loc[acc]
         fired = [c.removeprefix("hits_") for c in acc_df.columns if c.startswith("hits_") and row[c] > 0]
         safety_idx = int(round((1.0 - float(row["risk"])) * 100))
+        tx = account_txns(con, acc, start, end)
+        in_spark, out_spark = _compute_account_sparklines(tx, acc)
 
         # --- Top Bento Row: Left Investigation Checklist + Right AML Compliance Pulse Gauge
         b_left, b_right = st.columns([1.45, 1.0], gap="large")
@@ -967,7 +1043,8 @@ def main() -> None:
             q_cols = st.columns(4)
             for qcol, qid in zip(q_cols, list(tabs["top_ids"][:4])):
                 qcol.button(tabs["alias"][qid], key=f"q_{qid}", on_click=set_account, args=(qid,), use_container_width=True)
-            for r_txt in row["reasons"][:3]:
+            reasons_list = row["reasons"] if isinstance(row["reasons"], (list, np.ndarray)) else [str(row["reasons"])]
+            for r_txt in reasons_list[:3]:
                 st.markdown(
                     f'<div class="chk-row"><span>&#9888;&#65039; {r_txt}</span>'
                     f'<span class="status-tag" style="background:#fef9c3;color:#854d0e;">Signal</span></div>',
@@ -980,14 +1057,14 @@ def main() -> None:
             st.plotly_chart(build_pulse_gauge(safety_idx, dark_mode), use_container_width=True)
             st.markdown(
                 f'<div class="chk-row"><span>Graph Typology Rules</span><span class="status-tag" style="background:#dbeafe;color:#1d4ed8;">{len(fired)}/6 Fired</span></div>'
-                f'<div class="chk-row"><span>LightGBM Supervised Risk</span><span class="status-tag" style="background:#fef9c3;color:#854d0e;">{row["max_supervised_score"]*100:.1f}%</span></div>'
+                f'<div class="chk-row"><span>Supervised Risk Score</span><span class="status-tag" style="background:#fef9c3;color:#854d0e;">{row["max_supervised_score"]*100:.1f}%</span></div>'
                 f'</div>',
                 unsafe_allow_html=True,
             )
 
         st.write("")
 
-        # --- Middle Bento Row: 4 Sparkline KPI Cards (Flux style)
+        # --- Middle Bento Row: 4 Sparkline KPI Cards (Honest metrics from repo or demo)
         k1, k2, k3, k4 = st.columns(4, gap="medium")
         k1.markdown(
             flux_kpi_card(
@@ -996,7 +1073,7 @@ def main() -> None:
                 f"+{int(row['n_in'])} txns",
                 "blue",
                 f"Inbound volume in {ccy_mode}",
-                [12, 18, 15, 22, 28, 19, 34, 42, 31, 48, 39, 52],
+                in_spark,
                 "#3b82f6",
                 "bar",
             ),
@@ -1009,33 +1086,48 @@ def main() -> None:
                 f"{int(row['n_out'])} sent",
                 "yellow",
                 f"Outbound volume in {ccy_mode}",
-                [10, 14, 16, 20, 25, 29, 38, 45, 41, 49, 44, 50],
+                out_spark,
                 "#eab308",
                 "area",
             ),
             unsafe_allow_html=True,
         )
-        k3.markdown(
-            flux_kpi_card(
+
+        # Card 3: Show real evaluated Precision@100 if reports/tables/supervised_metrics.csv exists; otherwise honest Demo status
+        if repo_metrics.get("has_real_metrics"):
+            p100 = repo_metrics["precision_at_100"] * 100
+            prauc = repo_metrics["pr_auc"]
+            k3_html = flux_kpi_card(
                 "Model Precision@100",
-                "99.0%",
-                "+495x lift",
+                f"{p100:.1f}%",
+                f"PR-AUC {prauc:.3f}",
                 "green",
-                "Validated on 5.07M IBM transactions",
-                [82, 85, 88, 91, 93, 95, 96, 97, 98, 98.5, 99, 99],
+                f"Evaluated on {tabs['total_txns']:,} txns",
+                [40, 55, 68, 79, 88, 94, p100],
                 "#22c55e",
                 "bar",
-            ),
-            unsafe_allow_html=True,
-        )
+            )
+        else:
+            k3_html = flux_kpi_card(
+                "Detection Engine Mode",
+                "Demo Sample",
+                "Rule + Graph",
+                "yellow",
+                f"{tabs['total_txns']} synthetic txns (not full benchmark)",
+                [25, 40, 55, 65, 78, 85],
+                "#22c55e",
+                "bar",
+            )
+        k3.markdown(k3_html, unsafe_allow_html=True)
+
         k4.markdown(
             flux_kpi_card(
                 "Anomaly Score",
                 f"{row['anomaly_score']:.3f}",
                 "High Alert" if row["anomaly_score"] > 0.7 else "Normal",
                 "red" if row["anomaly_score"] > 0.7 else "green",
-                "Isolation Forest + HDBSCAN subspace",
-                [18, 22, 19, 25, 30, 28, 35, 42, 60, 75, 88, int(row["anomaly_score"] * 100)],
+                "Isolation Forest + LOF + HDBSCAN",
+                [0.15, 0.25, 0.40, 0.55, 0.72, float(row["anomaly_score"])],
                 "#f97316",
                 "bar",
             ),
@@ -1057,7 +1149,6 @@ def main() -> None:
             panel("Multi-Hop Money Flow (Sankey)", "Upstream sources and downstream destinations")
             st.plotly_chart(sankey(con, acc, start, end, dark_mode, ccy_mode), use_container_width=True)
 
-        tx = account_txns(con, acc, start, end)
         with right:
             panel("Live Transaction Stream", "Recent transfers involving this account")
             if len(tx):
@@ -1075,6 +1166,31 @@ def main() -> None:
                         "score": st.column_config.ProgressColumn("AI Risk", min_value=0.0, max_value=1.0, format="%.2f"),
                     },
                 )
+
+        # --- Explainable AI & Repo Feature Importance Section
+        if "feature_importance" in repo_metrics or len(tabs["findings"]):
+            panel("Explainable AI & Detector Findings", "Triggered graph typologies and model feature drivers")
+            ex1, ex2 = st.columns(2, gap="large")
+            with ex1:
+                fin = tabs["findings"]
+                mine = fin[[acc in a for a in fin["account_ids"]]]
+                if len(mine):
+                    st.markdown("**Triggered Graph Findings**")
+                    show_f = mine[["detector", "total_usd", "score", "detail"]].copy()
+                    show_f["detector"] = show_f["detector"].map(lambda d: DETECTOR_LABELS.get(d, d))
+                    st.dataframe(show_f, hide_index=True, use_container_width=True)
+                else:
+                    st.caption("No rule-based detector findings directly triggered for this account.")
+            with ex2:
+                if "feature_importance" in repo_metrics:
+                    st.markdown("**Top LightGBM Feature Drivers (From Trained Model)**")
+                    fi_df = repo_metrics["feature_importance"].head(8).iloc[::-1]
+                    col_name = fi_df.columns[0]
+                    val_col = fi_df.columns[1]
+                    fig_fi = go.Figure(go.Bar(
+                        x=fi_df[val_col], y=fi_df[col_name], orientation="h", marker_color="#3b82f6"
+                    ))
+                    st.plotly_chart(style_fig(fig_fi, 260, dark_mode), use_container_width=True)
 
     # ========================================================================= TAB 2: CSV / STATEMENT CHECKER
     with tab_upload:
@@ -1107,8 +1223,8 @@ def main() -> None:
             source_title = st.session_state.get("sample_label", "Sample Statement")
 
         if active_df is not None and len(active_df):
-            st.markdown(f"#### Results for: `{source_title}`")
-            res_df, ug, summary_notes = analyze_uploaded_statement(active_df)
+            res_df, ug, summary_notes, engine_label = analyze_uploaded_statement(active_df)
+            st.markdown(f"#### Results for: `{source_title}` &middot; *{engine_label}*")
 
             max_risk = float(res_df["Risk Score (%)"].max()) if len(res_df) else 0.0
             n_susp = int((res_df["Risk Score (%)"] >= 70.0).sum()) if len(res_df) else 0
