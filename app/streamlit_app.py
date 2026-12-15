@@ -56,15 +56,6 @@ FINDING_STYLES = {
     "pass_through": ("Pass-through conduit", [6, 4], "#f59e0b"),
 }
 
-CHIP_COLOURS = {
-    "temporal_cycle": "#eab308",
-    "fan_out": "#2563eb",
-    "fan_in": "#3b82f6",
-    "scatter_gather": "#16a34a",
-    "gather_scatter": "#22c55e",
-    "pass_through": "#f59e0b",
-}
-
 DETECTOR_LABELS = {
     "temporal_cycle": "Temporal Cycle",
     "fan_out": "Fan-Out",
@@ -104,13 +95,6 @@ def load_repo_metrics() -> dict:
     if fi_csv.exists():
         try:
             out["feature_importance"] = pd.read_csv(fi_csv)
-        except Exception:
-            pass
-
-    daily_csv = TABLES / "eda_daily.csv"
-    if daily_csv.exists():
-        try:
-            out["eda_daily"] = pd.read_csv(daily_csv)
         except Exception:
             pass
     return out
@@ -218,9 +202,9 @@ def _generate_demo_bundle() -> dict:
         })
         txn_id += 1
 
-    for _ in range(95):
+    for _ in range(36):
         u, v = rng.choice(acc_ids, size=2, replace=False)
-        amt = float(np.round(rng.lognormal(mean=7.4, sigma=1.0), 2))
+        amt = float(np.round(rng.lognormal(mean=7.4, sigma=0.9), 2))
         hrs = int(rng.integers(1, 360))
         sc = float(np.clip(rng.beta(1.2, 8.0), 0.01, 0.65))
         tx_records.append({
@@ -352,7 +336,7 @@ def short(acc: str) -> str:
     return load_tables()["alias"].get(acc, acc)
 
 
-# --------------------------------------------------------------------------- network
+# --------------------------------------------------------------------------- network (Clean & Easy View)
 def _fallback_ego_subgraph(tx_df: pd.DataFrame, acc: str, k: int, start, end, max_nodes: int) -> nx.MultiDiGraph:
     sub = tx_df[(tx_df["timestamp"] >= pd.Timestamp(start)) & (tx_df["timestamp"] <= pd.Timestamp(end))].copy()
     sub = sub[sub["src"] != sub["dst"]]
@@ -400,8 +384,9 @@ def ego_graph(acc: str, k: int, start, end, max_nodes: int) -> nx.MultiDiGraph:
 
 @st.cache_data(show_spinner=False, max_entries=32)
 def build_network_html(
-    _g: nx.MultiDiGraph, centre: str, key: tuple, show_truth: bool, dark_mode: bool, ccy_mode: str
+    _g: nx.MultiDiGraph, centre: str, key: tuple, show_truth: bool, dark_mode: bool, ccy_mode: str, clean_view: bool = True
 ) -> str:
+    """Clean, easy-to-read interactive network graph with clear labels and zero clutter."""
     g, tabs = _g, load_tables()
     acc = tabs["accounts"]
     con = tabs["con"]
@@ -421,59 +406,93 @@ def build_network_html(
         flow[u] += d["amt_usd"]
         flow[v] += d["amt_usd"]
         pairs.setdefault((u, v), []).append(d)
-    max_flow = max(flow.values()) if flow else 1.0
 
-    bg_col = "#0f172a" if dark_mode else "#ffffff"
+    # In Clean View, keep only top 16 highest-value/highest-risk connections so the graph stays super readable
+    if clean_view and len(pairs) > 16:
+        ranked_pairs = sorted(
+            pairs.items(),
+            key=lambda kv: (
+                any(i.get("is_laundering", 0) == 1 for i in kv[1]),
+                kv[0][0] == centre or kv[0][1] == centre,
+                sum(i["amt_usd"] for i in kv[1]),
+            ),
+            reverse=True,
+        )[:16]
+        pairs = dict(ranked_pairs)
+        active_nodes = {centre} | {n for (u, v) in pairs for n in (u, v)}
+    else:
+        active_nodes = set(g.nodes)
+
+    max_flow = max((flow[n] for n in active_nodes), default=1.0) or 1.0
+    bg_col = "#111827" if dark_mode else "#ffffff"
     font_col = "#f8fafc" if dark_mode else "#0f172a"
 
-    net = Network(height="500px", width="100%", directed=True, notebook=False,
+    net = Network(height="460px", width="100%", directed=True, notebook=False,
                   cdn_resources="in_line", bgcolor=bg_col, font_color=font_col)
     net.set_options(json.dumps({
         "physics": {
-            "barnesHut": {
-                "gravitationalConstant": -11000,
-                "centralGravity": 0.15,
-                "springLength": 220,
-                "springConstant": 0.03,
-                "damping": 0.25,
-                "avoidOverlap": 0.85,
+            "enabled": True,
+            "repulsion": {
+                "nodeDistance": 210,
+                "centralGravity": 0.12,
+                "springLength": 210,
+                "springConstant": 0.04,
+                "damping": 0.35,
             },
-            "stabilization": {"iterations": 180},
+            "solver": "repulsion",
+            "stabilization": {"iterations": 200},
         },
         "nodes": {
-            "font": {"size": 14, "face": "Inter, system-ui, sans-serif", "strokeWidth": 3,
-                     "strokeColor": bg_col},
+            "font": {
+                "size": 14,
+                "face": "Inter, system-ui, sans-serif",
+                "strokeWidth": 4,
+                "strokeColor": bg_col,
+            },
         },
-        "interaction": {"hover": True, "tooltipDelay": 60, "navigationButtons": True},
-        "edges": {"smooth": {"type": "curvedCW", "roundness": 0.15}, "arrows": {"to": {"scaleFactor": 0.7}}},
+        "interaction": {"hover": True, "tooltipDelay": 50, "navigationButtons": False, "zoomView": True},
+        "edges": {
+            "smooth": {"type": "curvedCW", "roundness": 0.18},
+            "arrows": {"to": {"enabled": True, "scaleFactor": 0.75}},
+            "font": {"size": 11, "align": "middle", "strokeWidth": 3, "strokeColor": bg_col},
+        },
     }))
 
     illicit_nodes = (
-        {n for u, v, d in g.edges(data=True) if d.get("is_laundering") for n in (u, v)}
+        {n for (u, v), items in pairs.items() if any(i.get("is_laundering") for i in items) for n in (u, v)}
         if show_truth else set()
     )
 
-    for n in g.nodes:
+    for n in active_nodes:
         row = acc.loc[n] if n in acc.index else None
         a_score = float(row["anomaly_score"]) if row is not None and pd.notna(row["anomaly_score"]) else 0.0
-        size = 14 + 22 * np.log1p(flow[n]) / np.log1p(max_flow)
+        size = 18 + 16 * np.log1p(flow[n]) / np.log1p(max_flow)
         is_c = n == centre
         flow_str = format_money(flow[n], ccy_mode)
         title = (
-            f"<b>{short(n)}</b><br>Account: {n}<br>Anomaly score: {a_score:.3f}<br>"
-            f"Graph volume: {flow_str}<br>Hop distance: {g.nodes[n].get('hop', '?')}"
+            f"<b>{short(n)}</b><br>Account ID: {n}<br>Anomaly Score: {a_score:.3f}<br>"
+            f"Total Flow: {flow_str}"
         )
         if row is not None:
-            title += f"<br>Supervised max: {row['max_supervised_score']:.3f}"
-        border = "#eab308" if is_c else ("#ef4444" if n in illicit_nodes else "#3b82f6")
+            title += f"<br>AI Risk Score: {row['max_supervised_score']*100:.1f}%"
+
+        if is_c:
+            node_bg, border = "#eab308", "#0f172a" if not dark_mode else "#ffffff"
+        elif a_score >= 0.75 or n in illicit_nodes:
+            node_bg, border = "#ef4444", "#991b1b"
+        elif a_score >= 0.40:
+            node_bg, border = "#f59e0b", "#b45309"
+        else:
+            node_bg, border = "#22c55e", "#15803d"
+
         net.add_node(
             n,
             label=short(n),
             title=title,
-            size=size * (1.35 if is_c else 1.0),
+            size=size * (1.3 if is_c else 1.0),
             shape="star" if is_c else "dot",
-            color={"background": to_hex(ANOMALY_CMAP(a_score)), "border": border},
-            borderWidth=4 if (is_c or n in illicit_nodes) else 2,
+            color={"background": node_bg, "border": border},
+            borderWidth=3 if is_c else 2,
         )
 
     for (u, v), items in pairs.items():
@@ -481,24 +500,21 @@ def build_network_html(
         scores = [float(sc.loc[i["txn_id"], "score"]) if i["txn_id"] in sc.index else 0.0 for i in items]
         top = max(scores)
         dets = {txn_det[i["txn_id"]] for i in items if i["txn_id"] in txn_det}
-        rows_html = "".join(
-            f"<br>{format_money(i['amt_usd'], ccy_mode)} | {pd.Timestamp(i['timestamp']):%Y-%m-%d %H:%M} | "
-            f"{i['payment_format']} | {i['pay_ccy']}->{i['recv_ccy']}"
-            for i in sorted(items, key=lambda i: -i["amt_usd"])[:6]
-        )
-        title = f"<b>{len(items)} txn(s), {format_money(total, ccy_mode)}</b> (max score {top:.3f}){rows_html}"
+        amt_lbl = format_money(total, ccy_mode)
+        title = f"<b>{short(u)} &rarr; {short(v)}</b><br>{len(items)} txn(s) &middot; {amt_lbl}<br>Max Risk: {top*100:.1f}%"
         if dets:
-            title += "<br><i>Findings: " + ", ".join(FINDING_STYLES[d][0] for d in sorted(dets)) + "</i>"
-        if show_truth and any(i.get("is_laundering") for i in items):
-            title += "<br><b>Ground truth: Laundering</b>"
+            title += "<br>Pattern: " + ", ".join(FINDING_STYLES[d][0] for d in sorted(dets))
+
+        edge_col = "#ef4444" if top >= 0.75 else ("#eab308" if top >= 0.45 else "#3b82f6")
         kw: dict = {}
         if dets:
             first = sorted(dets)[0]
-            kw = {"dashes": FINDING_STYLES[first][1], "shadow": True}
+            kw = {"dashes": FINDING_STYLES[first][1]}
         net.add_edge(
             u, v,
-            width=1.5 + 4.5 * np.log1p(total) / np.log1p(max(1.0, max_flow)),
-            color=to_hex(SCORE_CMAP(min(1.0, top))),
+            label=amt_lbl,
+            width=2.0 + 3.0 * np.log1p(total) / np.log1p(max(1.0, max_flow)),
+            color=edge_col,
             title=title,
             **kw,
         )
@@ -532,7 +548,6 @@ def build_sample_statement_csv(suspicious: bool = True) -> str:
 
 
 def analyze_uploaded_statement(df: pd.DataFrame) -> tuple[pd.DataFrame, nx.DiGraph, list[str], str]:
-    """Evaluate uploaded statement transactions using graph rules + saved LightGBM model if available."""
     cols = {c.lower().strip(): c for c in df.columns}
     src_col = next((cols[k] for k in ["from_account", "sender", "src", "from", "account", "source"] if k in cols), df.columns[0])
     dst_col = next((cols[k] for k in ["to_account", "receiver", "dst", "to", "counterparty", "beneficiary", "target"] if k in cols), df.columns[min(1, len(df.columns) - 1)])
@@ -623,7 +638,7 @@ def build_pulse_gauge(safety_score: int, dark_mode: bool) -> go.Figure:
         gauge={
             "shape": "angular",
             "axis": {"range": [0, 100], "visible": False},
-            "bar": {"color": "#0f172a" if not dark_mode else "#ffffff", "thickness": 0.12},
+            "bar": {"color": "#ffffff" if dark_mode else "#0f172a", "thickness": 0.12},
             "bgcolor": "rgba(0,0,0,0)",
             "borderwidth": 0,
             "steps": [
@@ -702,7 +717,6 @@ def flux_kpi_card(
 
 
 def _compute_account_sparklines(tx: pd.DataFrame, acc: str) -> tuple[list[float], list[float]]:
-    """Derive real daily/bucketed inflow & outflow sparkline series from actual account transactions."""
     if tx is None or len(tx) == 0:
         return [1.0, 1.0, 1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
     df_s = tx.sort_values("timestamp").copy()
@@ -777,21 +791,23 @@ def sankey(_con, acc: str, start, end, dark_mode: bool, ccy_mode: str, per_level
     return style_fig(fig, 440, dark_mode)
 
 
-# --------------------------------------------------------------------------- Flux Glassmorphic CSS
+# --------------------------------------------------------------------------- Flux Glassmorphic CSS (Fixed Dark Mode)
 def get_flux_css(dark_mode: bool) -> str:
     if dark_mode:
         app_bg = (
-            "radial-gradient(circle at 52% 28%, rgba(234, 179, 8, 0.22), transparent 36%), "
-            "radial-gradient(circle at 22% 72%, rgba(59, 130, 246, 0.24), transparent 40%), "
-            "radial-gradient(circle at 80% 75%, rgba(34, 197, 94, 0.20), transparent 38%), "
+            "radial-gradient(circle at 52% 24%, rgba(234, 179, 8, 0.24), transparent 36%), "
+            "radial-gradient(circle at 20% 70%, rgba(59, 130, 246, 0.28), transparent 42%), "
+            "radial-gradient(circle at 82% 72%, rgba(34, 197, 94, 0.22), transparent 40%), "
             "#0b0f19"
         )
-        glass_bg = "rgba(17, 24, 39, 0.74)"
-        glass_border = "rgba(255, 255, 255, 0.10)"
+        glass_bg = "rgba(17, 24, 39, 0.78)"
+        glass_border = "rgba(255, 255, 255, 0.12)"
         sidebar_bg = "#0f172a"
         text_primary = "#f8fafc"
-        text_muted = "#94a3b8"
-        pill_bg = "rgba(30, 41, 59, 0.85)"
+        text_muted = "#cbd5e1"
+        pill_bg = "rgba(30, 41, 59, 0.90)"
+        tab_active_bg = "#facc15"
+        tab_active_fg = "#0f172a"
     else:
         app_bg = (
             "radial-gradient(circle at 54% 26%, rgba(250, 204, 21, 0.34), transparent 36%), "
@@ -799,41 +815,50 @@ def get_flux_css(dark_mode: bool) -> str:
             "radial-gradient(circle at 78% 72%, rgba(134, 239, 172, 0.32), transparent 40%), "
             "#f5f6f8"
         )
-        glass_bg = "rgba(255, 255, 255, 0.78)"
-        glass_border = "rgba(255, 255, 255, 0.92)"
+        glass_bg = "rgba(255, 255, 255, 0.80)"
+        glass_border = "rgba(255, 255, 255, 0.94)"
         sidebar_bg = "#ffffff"
         text_primary = "#0f172a"
         text_muted = "#64748b"
         pill_bg = "rgba(255, 255, 255, 0.88)"
+        tab_active_bg = "#0f172a"
+        tab_active_fg = "#ffffff"
 
     return f"""
     <style>
-    .stApp {{
-        background: {app_bg};
-        background-attachment: fixed;
-        color: {text_primary};
+    /* Force background across all Streamlit root containers so Dark Mode toggle works reliably */
+    html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {{
+        background: {app_bg} !important;
+        background-attachment: fixed !important;
+        color: {text_primary} !important;
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
     }}
     .block-container {{padding-top: 1.1rem; padding-bottom: 3rem; max-width: 1520px;}}
-    header[data-testid="stHeader"] {{background: transparent;}}
+    header[data-testid="stHeader"] {{background: transparent !important;}}
 
-    /* Sidebar visibility */
-    [data-testid="stSidebar"] {{background: {sidebar_bg}; border-right: 1px solid {glass_border};}}
-    [data-testid="stSidebar"] * {{color: {text_primary} !important;}}
+    /* Sidebar */
+    [data-testid="stSidebar"], [data-testid="stSidebar"] > div:first-child {{
+        background: {sidebar_bg} !important;
+        border-right: 1px solid {glass_border} !important;
+    }}
+    [data-testid="stSidebar"] label, [data-testid="stSidebar"] p, [data-testid="stSidebar"] span,
+    [data-testid="stSidebar"] h1, [data-testid="stSidebar"] h2, [data-testid="stSidebar"] h3 {{
+        color: {text_primary} !important;
+    }}
     [data-testid="stSidebar"] input {{
         background-color: {glass_bg} !important;
         color: {text_primary} !important;
-        border: 1px solid rgba(148, 163, 184, 0.35) !important;
+        border: 1px solid rgba(148, 163, 184, 0.4) !important;
         border-radius: 10px !important;
     }}
 
     /* Flux Top Greeting Bar */
     .flux-header {{
         display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-        gap: 14px; margin-bottom: 18px; padding: 6px 4px;
+        gap: 14px; margin-bottom: 16px; padding: 6px 4px;
     }}
-    .flux-title {{font-size: 2.05rem; font-weight: 650; color: {text_primary}; letter-spacing: -0.03em; margin: 0;}}
-    .flux-subtitle {{font-size: 0.90rem; color: {text_muted}; margin-top: 2px;}}
+    .flux-title {{font-size: 2.05rem; font-weight: 700; color: {text_primary} !important; letter-spacing: -0.03em; margin: 0;}}
+    .flux-subtitle {{font-size: 0.90rem; color: {text_muted} !important; margin-top: 2px;}}
     .flux-cta-yellow {{
         display: inline-block; background: #facc15; color: #0f172a !important;
         font-weight: 700; font-size: 0.83rem; padding: 10px 18px; border-radius: 999px;
@@ -847,46 +872,61 @@ def get_flux_css(dark_mode: bool) -> str:
 
     /* Glassmorphic Bento Cards */
     .flux-card {{
-        background: {glass_bg};
+        background: {glass_bg} !important;
         backdrop-filter: blur(18px);
         -webkit-backdrop-filter: blur(18px);
-        border: 1px solid {glass_border};
+        border: 1px solid {glass_border} !important;
         border-radius: 20px;
         padding: 18px 20px 14px;
-        box-shadow: 0 8px 28px rgba(15, 23, 42, 0.06);
+        box-shadow: 0 8px 28px rgba(15, 23, 42, 0.08);
         height: 100%;
     }}
     .flux-card-top {{display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;}}
-    .flux-lbl {{font-size: 0.82rem; font-weight: 600; color: {text_muted};}}
-    .flux-arrow {{font-size: 0.95rem; color: {text_muted};}}
+    .flux-lbl {{font-size: 0.82rem; font-weight: 600; color: {text_muted} !important;}}
+    .flux-arrow {{font-size: 0.95rem; color: {text_muted} !important;}}
     .flux-val-row {{display: flex; align-items: center; gap: 10px;}}
-    .flux-val {{font-size: 1.85rem; font-weight: 700; color: {text_primary}; letter-spacing: -0.02em;}}
+    .flux-val {{font-size: 1.85rem; font-weight: 700; color: {text_primary} !important; letter-spacing: -0.02em;}}
     .flux-pill {{font-size: 0.72rem; font-weight: 700; padding: 3px 9px; border-radius: 999px;}}
-    .flux-sub {{font-size: 0.78rem; color: {text_muted}; margin-top: 3px;}}
+    .flux-sub {{font-size: 0.78rem; color: {text_muted} !important; margin-top: 3px;}}
     .flux-spark {{margin-top: 10px;}}
 
     /* Navigation Tabs */
     .stTabs [data-baseweb="tab-list"] {{
-        gap: 8px; background: {pill_bg}; padding: 6px; border-radius: 999px;
+        gap: 8px; background: {pill_bg} !important; padding: 6px; border-radius: 999px;
         border: 1px solid {glass_border}; width: fit-content; margin-bottom: 14px;
     }}
     .stTabs [data-baseweb="tab"] {{
         border-radius: 999px; padding: 8px 18px; font-weight: 650;
-        color: {text_muted} !important; background: transparent;
+        color: {text_muted} !important; background: transparent !important;
     }}
     .stTabs [aria-selected="true"] {{
-        background: #0f172a !important; color: #ffffff !important;
+        background: {tab_active_bg} !important; color: {tab_active_fg} !important;
+    }}
+
+    /* Buttons */
+    .stButton > button {{
+        background: {pill_bg} !important;
+        color: {text_primary} !important;
+        border: 1px solid {glass_border} !important;
+        border-radius: 12px !important;
+        font-weight: 600 !important;
     }}
 
     /* Status & Checklist items */
     .chk-row {{
         display: flex; justify-content: space-between; align-items: center;
         padding: 9px 12px; border-radius: 12px; margin-bottom: 7px;
-        background: rgba(148, 163, 184, 0.10); font-size: 0.84rem;
+        background: rgba(148, 163, 184, 0.14); font-size: 0.84rem;
+        color: {text_primary} !important;
     }}
     .status-tag {{font-size: 0.70rem; font-weight: 700; padding: 3px 10px; border-radius: 999px;}}
-    .panel-title {{font-size: 1.08rem; font-weight: 700; color: {text_primary}; margin: 18px 0 2px;}}
-    .panel-sub {{font-size: 0.84rem; color: {text_muted}; margin-bottom: 8px;}}
+    .panel-title {{font-size: 1.08rem; font-weight: 700; color: {text_primary} !important; margin: 18px 0 2px;}}
+    .panel-sub {{font-size: 0.84rem; color: {text_muted} !important; margin-bottom: 8px;}}
+    .net-legend {{
+        display: flex; flex-wrap: wrap; gap: 18px; font-size: 0.78rem;
+        color: {text_muted} !important; padding: 8px 14px; border-radius: 12px;
+        background: {glass_bg}; border: 1px solid {glass_border}; margin-top: 6px;
+    }}
     iframe {{border-radius: 18px; border: 1px solid {glass_border};}}
     </style>
     """
@@ -939,11 +979,11 @@ def main() -> None:
 
     # Sidebar controls
     st.sidebar.markdown("## Workspace Controls")
-    dark_mode = st.sidebar.toggle("Dark Mode", value=False)
+    dark_mode = st.sidebar.toggle("Dark Mode", key="dark_mode_toggle", value=False)
     ccy_mode = st.sidebar.radio("Currency", ["INR", "USD"], horizontal=True, index=0)
     st.markdown(get_flux_css(dark_mode), unsafe_allow_html=True)
 
-    # Honest Header Status Badge (distinguishes Demo Data Mode vs Full Pipeline Mode)
+    # Honest Header Status Badge
     if is_demo:
         header_badge = f'<span class="flux-cta-yellow">&#9888; Demo Mode &middot; {tabs["total_accounts"]} Synthetic Accounts</span>'
     else:
@@ -1000,7 +1040,7 @@ def main() -> None:
             key="top_table",
             on_select=on_pick,
             selection_mode="single-row",
-            height=240,
+            height=220,
             column_config={
                 c: st.column_config.ProgressColumn(c, min_value=0.0, max_value=1.0, format="%.2f")
                 for c in top.columns if c != "Name"
@@ -1008,13 +1048,14 @@ def main() -> None:
         )
 
         st.sidebar.markdown("## Graph Filters")
-        k = st.sidebar.slider("Hop depth", 1, 3, 2)
+        k = st.sidebar.slider("Hop depth", 1, 3, 1, help="1-hop shows direct connections cleanly; 2-3 hops expands wider rings.")
+        clean_view = st.sidebar.toggle("Simplified Clean Graph", value=True, help="Keep top 16 key flows so the graph stays easy to read.")
         t_min = pd.Timestamp(tabs["t_min"]).to_pydatetime()
         t_max = pd.Timestamp(tabs["t_max"]).to_pydatetime()
         start, end = st.sidebar.slider(
             "Date window", min_value=t_min, max_value=t_max, value=(t_min, t_max), format="MMM DD HH:mm"
         )
-        max_nodes = st.sidebar.number_input("Max nodes", 20, 1000, 300, step=20)
+        max_nodes = st.sidebar.number_input("Max nodes", 10, 500, 120, step=10)
         show_truth = st.sidebar.toggle("Show ground-truth labels", value=False)
 
         acc = (st.session_state.get("account_input") or default_acc).strip()
@@ -1064,7 +1105,7 @@ def main() -> None:
 
         st.write("")
 
-        # --- Middle Bento Row: 4 Sparkline KPI Cards (Honest metrics from repo or demo)
+        # --- Middle Bento Row: 4 Sparkline KPI Cards
         k1, k2, k3, k4 = st.columns(4, gap="medium")
         k1.markdown(
             flux_kpi_card(
@@ -1093,7 +1134,6 @@ def main() -> None:
             unsafe_allow_html=True,
         )
 
-        # Card 3: Show real evaluated Precision@100 if reports/tables/supervised_metrics.csv exists; otherwise honest Demo status
         if repo_metrics.get("has_real_metrics"):
             p100 = repo_metrics["precision_at_100"] * 100
             prauc = repo_metrics["pr_auc"]
@@ -1134,14 +1174,24 @@ def main() -> None:
             unsafe_allow_html=True,
         )
 
-        # --- Bottom Bento Row: Interactive Graph + Live Runs Stream
-        panel("Interactive Multi-Hop Transaction Network", f"{k}-hop neighbourhood ({start:%b %d} to {end:%b %d})")
+        # --- Clean Interactive Transaction Network
+        panel("Interactive Transaction Network", f"{k}-hop neighbourhood ({start:%b %d} to {end:%b %d}) — drag nodes or hover for details")
         g = ego_graph(acc, k, start, end, int(max_nodes))
         if g.number_of_edges() > 0:
             components.html(
-                build_network_html(g, acc, (acc, k, start, end, int(max_nodes)), show_truth, dark_mode, ccy_mode),
-                height=520,
+                build_network_html(g, acc, (acc, k, start, end, int(max_nodes), clean_view), show_truth, dark_mode, ccy_mode, clean_view),
+                height=480,
                 scrolling=False,
+            )
+            st.markdown(
+                '<div class="net-legend">'
+                '<span>&#11088; <b>Selected Account</b></span>'
+                '<span>&#128308; <b>High-Risk / Suspicious Node</b></span>'
+                '<span>&#128994; <b>Normal / Safe Node</b></span>'
+                '<span><b style="color:#ef4444;">&rarr; Red Arrow:</b> Flagged / High-Risk Transfer</span>'
+                '<span><b style="color:#3b82f6;">&rarr; Blue Arrow:</b> Normal Transfer</span>'
+                '</div>',
+                unsafe_allow_html=True,
             )
 
         left, right = st.columns([1.15, 1.0], gap="large")
@@ -1292,13 +1342,14 @@ def main() -> None:
                 )
             with col_net:
                 st.markdown("**Uploaded Statement Network Graph**")
-                bg_c = "#0f172a" if dark_mode else "#ffffff"
+                bg_c = "#111827" if dark_mode else "#ffffff"
                 fg_c = "#f8fafc" if dark_mode else "#0f172a"
                 unet = Network(height="380px", width="100%", directed=True, notebook=False,
                                cdn_resources="in_line", bgcolor=bg_c, font_color=fg_c)
                 unet.set_options(json.dumps({
-                    "physics": {"barnesHut": {"gravitationalConstant": -8000, "springLength": 180, "avoidOverlap": 0.8}},
+                    "physics": {"repulsion": {"nodeDistance": 180, "springLength": 180}, "solver": "repulsion"},
                     "nodes": {"font": {"size": 14, "strokeWidth": 3, "strokeColor": bg_c}},
+                    "interaction": {"navigationButtons": False},
                 }))
                 risk_lookup = dict(zip(res_df["Account ID"], res_df["Risk Score (%)"]))
                 for node in ug.nodes:
@@ -1306,7 +1357,7 @@ def main() -> None:
                     ncol = "#ef4444" if r_val >= 70 else ("#eab308" if r_val >= 40 else "#22c55e")
                     unet.add_node(node, label=node, color=ncol, size=22, title=f"{node} | Risk: {r_val}%")
                 for u, v, d in ug.edges(data=True):
-                    unet.add_edge(u, v, width=2.5, color="#3b82f6", title=f"Amount: {d['amount']:,.2f} ({d['count']} txns)")
+                    unet.add_edge(u, v, label=f"{d['amount']:,.0f}", width=2.5, color="#3b82f6", title=f"Amount: {d['amount']:,.2f} ({d['count']} txns)")
                 components.html(unet.generate_html(notebook=False), height=400, scrolling=False)
 
 
